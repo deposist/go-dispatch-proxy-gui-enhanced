@@ -1,0 +1,28 @@
+{
+	"luci-app-dispatch-proxy": {
+		"description": "Grant access to Dispatch Proxy configuration",
+		"read": {
+			"uci": [
+				"dispatch-proxy"
+			],
+			"ubus": {
+				"network.interface": [
+					"dump"
+				],
+				"rc": [
+					"list"
+				]
+			}
+		},
+		"write": {
+			"uci": [
+				"dispatch-proxy"
+			],
+			"ubus": {
+				"rc": [
+					"init"
+				]
+			}
+		}
+	}
+}

@@ -1,3 +1,5 @@
+//go:build !openwrt
+
 package main
 
 import (
@@ -19,11 +21,11 @@ func (m MatrixTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) 
 		return color.RGBA{0, 255, 65, 255} // Verde fosforescente
 	case theme.ColorNameDisabledButton:
 		return color.RGBA{0, 180, 45, 255}
-	
+
 	// Sfondo log nero profondo
 	case theme.ColorNameInputBackground:
 		return color.RGBA{10, 10, 10, 255}
-	
+
 	// ✓ CORREZIONI LINUX - Forza tema scuro uniforme
 	case theme.ColorNameBackground:
 		return color.RGBA{30, 30, 30, 255} // Background principale
@@ -35,7 +37,7 @@ func (m MatrixTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) 
 		return color.RGBA{80, 80, 80, 255} // Hover
 	case theme.ColorNameShadow:
 		return color.RGBA{0, 0, 0, 100} // Ombre
-	
+
 	default:
 		return theme.DefaultTheme().Color(name, variant)
 	}

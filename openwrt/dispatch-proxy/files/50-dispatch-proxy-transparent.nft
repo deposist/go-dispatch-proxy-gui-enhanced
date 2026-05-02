@@ -1,0 +1,7 @@
+# Transparent TCP dispatch for LAN clients.
+# Only public IPv4 destinations are redirected, so router access and local/private
+# networks stay outside the proxy loop.
+chain codex_dispatch_proxy_dstnat {
+	type nat hook prerouting priority dstnat - 1; policy accept;
+	iifname "br-lan" ip protocol tcp ip daddr != { 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } redirect to :8081
+}

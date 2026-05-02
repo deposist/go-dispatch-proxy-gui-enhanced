@@ -205,11 +205,85 @@ jobs:
           path: fyne-cross/bin/linux-arm/dispatch-proxy-gui
           retention-days: 30
 
+  # ========== OPENWRT BUNDLES ==========
+  build-openwrt-bundles:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 📄 Checkout
+        uses: actions/checkout@v6
+
+      - name: 🛠️ Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.x'
+
+      - name: 📦 Build OpenWrt release bundles
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          build_bundle() {
+            local name="$1"
+            local goarch="$2"
+            local goarm="${3:-}"
+            local gomips="${4:-}"
+            local uname_arch="${5:-}"
+
+            local root="dist/release/dispatch-proxy-openwrt-1.1-${name}"
+            rm -rf "$root"
+            mkdir -p \
+              "$root/usr/bin" \
+              "$root/etc/init.d" \
+              "$root/etc/config" \
+              "$root/etc/hotplug.d/iface" \
+              "$root/www/luci-static/resources/view" \
+              "$root/usr/share/luci/menu.d" \
+              "$root/usr/share/rpcd/acl.d"
+
+            local env_args=(GOOS=linux GOARCH="$goarch" CGO_ENABLED=0)
+            [ -n "$goarm" ] && env_args+=(GOARM="$goarm")
+            [ -n "$gomips" ] && env_args+=(GOMIPS="$gomips")
+            env "${env_args[@]}" go build -tags openwrt -trimpath -ldflags "-s -w" -o "$root/usr/bin/dispatch-proxy" .
+
+            cp openwrt/dispatch-proxy/files/dispatch-proxy.init "$root/etc/init.d/dispatch-proxy"
+            cp openwrt/dispatch-proxy/files/dispatch-proxy.config "$root/etc/config/dispatch-proxy"
+            cp openwrt/dispatch-proxy/files/90-dispatch-proxy "$root/etc/hotplug.d/iface/90-dispatch-proxy"
+            cp openwrt/dispatch-proxy/files/dispatch-proxy.js "$root/www/luci-static/resources/view/dispatch-proxy.js"
+            cp openwrt/dispatch-proxy/files/luci-app-dispatch-proxy.json "$root/usr/share/luci/menu.d/luci-app-dispatch-proxy.json"
+            cp openwrt/dispatch-proxy/files/luci-app-dispatch-proxy.acl.json "$root/usr/share/rpcd/acl.d/luci-app-dispatch-proxy.json"
+            cp openwrt/release/install.sh "$root/install.sh"
+            printf "%s" "$uname_arch" > "$root/ARCH"
+
+            tar -czf "dist/release/dispatch-proxy-openwrt-1.1-${name}.tar.gz" -C dist/release "dispatch-proxy-openwrt-1.1-${name}"
+          }
+
+          mkdir -p dist/release
+          build_bundle x86_64 amd64 "" "" "x86_64"
+          build_bundle arm64 arm64 "" "" "aarch64 arm64"
+          build_bundle armv7 arm 7 "" "armv7l armv7"
+          build_bundle armv6 arm 6 "" "armv6l armv6"
+          build_bundle mipsle-softfloat mipsle "" softfloat "mips mipsel"
+          build_bundle mips-softfloat mips "" softfloat "mips"
+          build_bundle riscv64 riscv64 "" "" "riscv64"
+
+          cd dist/release
+          sha256sum *.tar.gz > SHA256SUMS.txt
+
+      - name: 📤 Upload OpenWrt bundles
+        uses: actions/upload-artifact@v7
+        with:
+          name: openwrt-bundles
+          path: |
+            dist/release/*.tar.gz
+            dist/release/SHA256SUMS.txt
+          retention-days: 30
+
   # ========== RELEASE (opzionale) ==========
   create-release:
     needs: [
       build-windows-amd64, build-windows-386, build-windows-arm64,
-      build-linux-amd64, build-linux-386, build-linux-arm64, build-linux-arm
+      build-linux-amd64, build-linux-386, build-linux-arm64, build-linux-arm,
+      build-openwrt-bundles
     ]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/')
@@ -226,6 +300,7 @@ jobs:
           cd linux-386 && tar -czf ../dispatch-proxy-linux-386.tar.gz * && cd ..
           cd linux-arm64 && tar -czf ../dispatch-proxy-linux-arm64.tar.gz * && cd ..
           cd linux-arm && tar -czf ../dispatch-proxy-linux-arm.tar.gz * && cd ..
+          cp openwrt-bundles/* .
 
       - name: 🚀 Create GitHub Release
         uses: softprops/action-gh-release@v3
@@ -238,6 +313,8 @@ jobs:
             dispatch-proxy-linux-386.tar.gz
             dispatch-proxy-linux-arm64.tar.gz
             dispatch-proxy-linux-arm.tar.gz
+            dispatch-proxy-openwrt-1.1-*.tar.gz
+            SHA256SUMS.txt
           draft: false
           prerelease: false
         env:

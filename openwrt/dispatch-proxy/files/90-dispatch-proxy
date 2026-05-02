@@ -1,0 +1,5 @@
+#!/bin/sh
+
+[ "$ACTION" = "ifup" ] || [ "$ACTION" = "ifdown" ] || exit 0
+/etc/init.d/dispatch-proxy enabled || exit 0
+/etc/init.d/dispatch-proxy reload

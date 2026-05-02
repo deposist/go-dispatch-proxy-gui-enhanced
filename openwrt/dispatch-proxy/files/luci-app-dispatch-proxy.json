@@ -1,0 +1,15 @@
+{
+	"admin/network/dispatch-proxy": {
+		"title": "Dispatch Proxy",
+		"order": 610,
+		"action": {
+			"type": "view",
+			"path": "dispatch-proxy"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-dispatch-proxy"
+			]
+		}
+	}
+}
