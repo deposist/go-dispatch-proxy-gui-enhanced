@@ -1,4 +1,18 @@
 # Go Dispatch Proxy GUI Enhanced 1.1
+<p align="center">
+  <a href="https://github.com/deposist/go-dispatch-proxy-gui-enhanced-http-socks4-openwrt/releases/latest">
+    <img src="https://img.shields.io/github/v/release/deposist/go-dispatch-proxy-gui-enhanced-http-socks4-openwrt?style=for-the-badge&label=latest" alt="Latest release">
+  </a>
+  <a href="https://github.com/deposist/go-dispatch-proxy-gui-enhanced-http-socks4-openwrt/releases">
+    <img src="https://img.shields.io/github/downloads/deposist/go-dispatch-proxy-gui-enhanced-http-socks4-openwrt/total?style=for-the-badge&label=downloads" alt="Downloads">
+  </a>
+  <a href="https://github.com/deposist/go-dispatch-proxy-gui-enhanced-http-socks4-openwrt/actions/workflows/build.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/deposist/go-dispatch-proxy-gui-enhanced-http-socks4-openwrt/build.yml?branch=master&style=for-the-badge&label=build" alt="Build">
+  </a>
+  <a href="https://github.com/deposist/go-dispatch-proxy-gui-enhanced-http-socks4-openwrt">
+    <img src="https://img.shields.io/github/go-mod/go-version/deposist/go-dispatch-proxy-gui-enhanced-http-socks4-openwrt?style=for-the-badge" alt="Go">
+  </a>
+</p>
 
 Go Dispatch Proxy GUI Enhanced shares outbound TCP connections across multiple
 network interfaces. It is useful when several mobile tethering links, USB
