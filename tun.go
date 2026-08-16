@@ -24,8 +24,8 @@ const (
 type upstreamProxy struct {
 	addr string
 
-	mu        sync.Mutex
-	excludes  []net.IPNet // destinations that bypass the proxy (VPN servers)
+	mu       sync.Mutex
+	excludes []net.IPNet // destinations that bypass the proxy (VPN servers)
 }
 
 func (u *upstreamProxy) String() string { return u.addr }
@@ -68,6 +68,7 @@ type TunServer struct {
 	log     LoggerFunc
 
 	dispatcher *Dispatcher
+	health     *HealthMonitor
 	dev        tun.Device
 	stack      *stack.Stack
 	nicID      tcpip.NICID
@@ -147,6 +148,12 @@ func (s *TunServer) resolveExcludes(hosts []string) {
 // Start brings up the TUN interface, the userspace stack, the DNS relay, and
 // the host routing that directs all IPv4 traffic into the tunnel.
 func (s *TunServer) Start(backendsConf []string, logger LoggerFunc) error {
+	return s.StartWithConfig(backendsConf, logger, nil)
+}
+
+// StartWithConfig is Start with explicit dispatch/health tuning. A nil cfg
+// selects DefaultDispatchConfig.
+func (s *TunServer) StartWithConfig(backendsConf []string, logger LoggerFunc, cfg *DispatchConfig) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -155,11 +162,18 @@ func (s *TunServer) Start(backendsConf []string, logger LoggerFunc) error {
 	}
 
 	s.log = logger
+	conf := DefaultDispatchConfig()
+	if cfg != nil {
+		conf = *cfg
+	}
 	backends := parseLoadBalancers(backendsConf, false)
 	if len(backends) == 0 {
 		return fmt.Errorf("no backends selected")
 	}
-	s.dispatcher = NewDispatcher(backends)
+	s.dispatcher = NewDispatcherWithConfig(backends, conf)
+	if logger != nil {
+		s.dispatcher.SetLogger(logger)
+	}
 
 	if err := ensureWintunDLL(); err != nil {
 		return err
@@ -198,9 +212,12 @@ func (s *TunServer) Start(backendsConf []string, logger LoggerFunc) error {
 		return fmt.Errorf("start dns relay: %w", err)
 	}
 
-	// Install routes and system DNS.
+	// Install routes and system DNS. Setup rolls back its own routes and
+	// resolv.conf changes on failure; Restore is idempotent, so calling it
+	// again here is harmless belt-and-braces.
 	s.routes = newRouteManager()
 	if err := s.routes.Setup(name); err != nil {
+		_ = s.routes.Restore()
 		s.dns.Stop()
 		s.stack.Close()
 		_ = dev.Close()
@@ -208,12 +225,26 @@ func (s *TunServer) Start(backendsConf []string, logger LoggerFunc) error {
 	}
 
 	s.running = true
+	s.health = NewHealthMonitor(backends, conf.Health, logger)
+	s.health.Start()
+
 	mode := "direct"
 	if s.upstream != nil {
 		mode = "upstream " + s.upstream.String()
 	}
 	s.log(fmt.Sprintf("[INFO] Tunnel started on %s (%s, %s)", name, tunIP, mode))
 	return nil
+}
+
+// Dispatcher returns the active dispatcher (nil when stopped). Safe to call
+// from any goroutine.
+func (s *TunServer) Dispatcher() *Dispatcher {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.running {
+		return nil
+	}
+	return s.dispatcher
 }
 
 // Stop removes the routes and DNS, then tears down the DNS relay, stack, and
@@ -228,10 +259,16 @@ func (s *TunServer) Stop() {
 		return
 	}
 	s.running = false
+	health := s.health
 	s.mu.Unlock()
 
+	if health != nil {
+		health.Stop()
+	}
 	if s.routes != nil {
-		_ = s.routes.Restore()
+		if err := s.routes.Restore(); err != nil {
+			s.log(fmt.Sprintf("[WARN] Tunnel route restore: %v", err))
+		}
 	}
 	if s.dns != nil {
 		s.dns.Stop()

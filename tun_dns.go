@@ -15,7 +15,7 @@ import (
 type dnsRelay struct {
 	dispatcher *Dispatcher
 	upstream   *upstreamProxy // may be nil
-	resolvers  []string      // host:port
+	resolvers  []string       // host:port
 	udp        *dns.Server
 	tcp        *dns.Server
 }
@@ -51,14 +51,20 @@ func (r *dnsRelay) Start(addr string) error {
 		}
 	}()
 
-	select {
-	case <-ready:
-		return nil
-	case err := <-fail:
-		return fmt.Errorf("dns listen: %w", err)
-	case <-time.After(2 * time.Second):
-		return fmt.Errorf("dns listen: startup timeout")
+	started := 0
+	for started < 2 {
+		select {
+		case <-ready:
+			started++
+		case err := <-fail:
+			r.Stop() // do not leak the server that did start
+			return fmt.Errorf("dns listen: %w", err)
+		case <-time.After(2 * time.Second):
+			r.Stop()
+			return fmt.Errorf("dns listen: startup timeout")
+		}
 	}
+	return nil
 }
 
 func (r *dnsRelay) Stop() {
