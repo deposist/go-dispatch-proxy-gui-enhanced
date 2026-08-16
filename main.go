@@ -1,3 +1,5 @@
+//go:build !openwrt
+
 package main
 
 import (
@@ -21,6 +23,7 @@ import (
 )
 
 var proxy ProxyServer
+var tunnel TunServer
 
 // Struttura per tracciare lo stato delle NIC nella GUI
 type NICRow struct {
@@ -56,8 +59,12 @@ func main() {
 	hostEntry.SetText("127.0.0.1")
 	portEntry := widget.NewEntry()
 	portEntry.SetText("8080")
-	tunnelCheck := widget.NewCheck("Tunnel Mode", nil)
-
+	forwardCheck := widget.NewCheck("Forward Mode", nil)
+	tunnelCheck := widget.NewCheck("Tunnel (system interface)", nil)
+	upstreamEntry := widget.NewEntry()
+	upstreamEntry.SetPlaceHolder("empty = direct; 127.0.0.1:1080 = VPN proxy (e.g. Karing)")
+	vpnHostEntry := widget.NewEntry()
+	vpnHostEntry.SetPlaceHolder("VPN server host(s), comma-separated (leave empty if none)")
 	// ✓ Quiet Mode: attivo di default per ridurre carico CPU/RAM
 	quietCheck := widget.NewCheck("Quiet Mode (hide DEBUG logs)", nil)
 	quietCheck.Checked = true
@@ -276,14 +283,28 @@ func main() {
 			statusLabel.SetText("🔴 Proxy: Stopped")
 			return
 		}
+		if tunnel.running {
+			startBtn.Disable()
+			startBtn.SetText("Stopping...")
+			go func() {
+				tunnel.Stop()
+				fyne.Do(func() {
+					startBtn.SetText("Start Proxy")
+					startBtn.Importance = widget.MediumImportance
+					startBtn.Enable()
+					statusLabel.SetText("🔴 Proxy: Stopped")
+				})
+			}()
+			return
+		}
 
 		nicMutex.RLock()
 		var selected []string
 		for ip, row := range nicRows {
 			if row.Check.Checked {
-				w := int(row.Slider.Value)
-				if w > 1 {
-					selected = append(selected, fmt.Sprintf("%s@%d", ip, w))
+				weight := int(row.Slider.Value)
+				if weight > 1 {
+					selected = append(selected, fmt.Sprintf("%s@%d", ip, weight))
 				} else {
 					selected = append(selected, ip)
 				}
@@ -296,6 +317,24 @@ func main() {
 			return
 		}
 
+		if tunnelCheck.Checked {
+			logger("--- Starting Tunnel ---")
+			tunnel.SetUpstream(upstreamEntry.Text)
+			tunnel.ResolveAndExclude(vpnHostEntry.Text)
+			go func() {
+				if err := tunnel.Start(selected, logger); err != nil {
+					logger(fmt.Sprintf("[ERROR] %v", err))
+					fyne.Do(func() {
+						statusLabel.SetText("🔴 Tunnel: Error")
+					})
+				}
+			}()
+			startBtn.SetText("Stop Tunnel")
+			startBtn.Importance = widget.HighImportance
+			statusLabel.SetText("▶ Tunnel: Running")
+			return
+		}
+
 		port, err := strconv.Atoi(portEntry.Text)
 		if err != nil {
 			dialog.ShowError(fmt.Errorf("invalid port: %v", err), w)
@@ -304,7 +343,7 @@ func main() {
 
 		logger("--- Starting Proxy ---")
 		go func() {
-			err = proxy.Start(hostEntry.Text, port, tunnelCheck.Checked, selected, logger)
+			err = proxy.Start(hostEntry.Text, port, forwardCheck.Checked, selected, logger)
 			if err != nil {
 				logger(fmt.Sprintf("[ERROR] %v", err))
 				fyne.Do(func() {
@@ -323,6 +362,9 @@ func main() {
 		if proxy.running {
 			proxy.Stop()
 		}
+		if tunnel.running {
+			tunnel.Stop()
+		}
 	})
 
 	// Init
@@ -338,6 +380,7 @@ func main() {
 			widget.NewFormItem("Port", portEntry),
 		),
 		widget.NewLabel("Protocols: HTTP, SOCKS5, SOCKS4/SOCKS4a"),
+		forwardCheck,
 		tunnelCheck,
 		quietCheck,
 		enableLogCheck, // ✓ Checkbox per disabilitare log

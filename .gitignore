@@ -12,3 +12,12 @@ build/*
 .vscode/
 *.swp
 *~
+
+# Local binary without extension
+dispatch-proxy-gui
+
+# CodeGraph index
+.codegraph/
+
+# Session-local design notes
+docs/superpowers/

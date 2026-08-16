@@ -1,3 +1,5 @@
+//go:build !openwrt
+
 package main
 
 import (
@@ -68,16 +70,16 @@ func (r *graphRenderer) Objects() []fyne.CanvasObject {
 	if r.bg == nil {
 		return []fyne.CanvasObject{}
 	}
-	
+
 	objs := []fyne.CanvasObject{r.bg}
 	w := r.m.Size().Width
 	h := r.m.Size().Height
-	
+
 	// ✓ Controllo dimensioni valide
 	if w <= 0 || h <= 0 || len(r.m.Data) < 2 {
 		return objs
 	}
-	
+
 	step := w / float32(len(r.m.Data)-1)
 
 	for i := 0; i < len(r.m.Data)-1; i++ {
@@ -85,7 +87,7 @@ func (r *graphRenderer) Objects() []fyne.CanvasObject {
 		y1 := h - (float32(r.m.Data[i]) / float32(r.m.MaxVal) * h)
 		x2 := float32(i+1) * step
 		y2 := h - (float32(r.m.Data[i+1]) / float32(r.m.MaxVal) * h)
-		
+
 		line := canvas.NewLine(r.m.LineColor)
 		line.StrokeWidth = 2.0 // ✓ Linea più spessa e visibile
 		line.Position1 = fyne.NewPos(x1, y1)

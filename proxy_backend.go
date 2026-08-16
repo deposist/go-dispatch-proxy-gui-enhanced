@@ -29,6 +29,7 @@ type ProxyServer struct {
 type Backend struct {
 	Address            string
 	Interface          string
+	IfIndex            int // OS interface index; 0 = unknown
 	ContentionRatio    int
 	CurrentConnections int
 }
@@ -160,28 +161,33 @@ func parseLoadBalancers(args []string, isTunnel bool) []*Backend {
 		}
 
 		var fullAddr, iface string
+		var ifIndex int
 		if isTunnel {
 			host, portStr, _ := net.SplitHostPort(addrPart)
 			p, _ := strconv.Atoi(portStr)
-			fullAddr = fmt.Sprintf("%s:%d", host, p)
+			fullAddr = net.JoinHostPort(host, strconv.Itoa(p))
 		} else {
 			if net.ParseIP(addrPart) == nil {
 				continue
 			}
-			fullAddr = fmt.Sprintf("%s:0", addrPart)
-			iface = getInterfaceFromIP(addrPart)
+			fullAddr = net.JoinHostPort(addrPart, "0")
+			iface, ifIndex = getInterfaceFromIP(addrPart)
 		}
 
 		list = append(list, &Backend{
 			Address:         fullAddr,
 			Interface:       iface,
+			IfIndex:         ifIndex,
 			ContentionRatio: ratio,
 		})
+
 	}
 	return list
 }
 
-func getInterfaceFromIP(ip string) string {
+// getInterfaceFromIP returns the interface name and OS interface index that
+// own the given IPv4 address.
+func getInterfaceFromIP(ip string) (string, int) {
 	ifaces, _ := net.Interfaces()
 	for _, iface := range ifaces {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
@@ -189,27 +195,32 @@ func getInterfaceFromIP(ip string) string {
 		}
 		addrs, _ := iface.Addrs()
 		for _, addr := range addrs {
-			if ipnet, ok := addr.(*net.IPNet); ok {
-				if ipnet.IP.String() == ip {
-					return iface.Name
-				}
+			if ipnet, ok := addr.(*net.IPNet); ok && ipnet.IP.String() == ip {
+				return iface.Name, iface.Index
 			}
 		}
 	}
-	return ""
+	return "", 0
 }
 
+type closeWriter interface {
+	CloseWrite() error
+}
+
+// pipe relays bytes bidirectionally. When either direction finishes, both
+// connections are closed, so teardown (e.g. the stack aborting a gVisor
+// endpoint) cannot leave the relay blocked on the other, still-open socket.
 func pipe(local, remote net.Conn) {
 	done := make(chan struct{}, 2)
-	cp := func(dst, src net.Conn) {
+	relay := func(dst, src net.Conn) {
 		io.Copy(dst, src)
-		if c, ok := dst.(*net.TCPConn); ok {
-			c.CloseWrite()
+		if c, ok := dst.(closeWriter); ok {
+			_ = c.CloseWrite()
 		}
 		done <- struct{}{}
 	}
-	go cp(local, remote)
-	go cp(remote, local)
+	go relay(local, remote)
+	go relay(remote, local)
 	<-done
 	local.Close()
 	remote.Close()
