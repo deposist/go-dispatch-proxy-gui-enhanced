@@ -25,21 +25,48 @@ import (
 var proxy ProxyServer
 var tunnel TunServer
 
-// Struttura per tracciare lo stato delle NIC nella GUI
+// NICRow tracks one interface row in the GUI.
 type NICRow struct {
-	Name     string
-	IP       string
-	Check    *widget.Check
-	Slider   *widget.Slider
-	ValueLbl *widget.Label
+	Name      string
+	IP        string
+	Check     *widget.Check
+	Slider    *widget.Slider
+	ValueLbl  *widget.Label
+	HealthLbl *widget.Label
 
-	// Widget per le statistiche (riutilizzati)
+	// Widgets per statistics panel (reused across refreshes)
 	StatsNameLbl *widget.Label
 	UpLbl        *widget.Label
 	DownLbl      *widget.Label
 	Graph        *MiniGraph
 	PrevSent     uint64
 	PrevRecv     uint64
+}
+
+// appState bundles everything the GUI and its background goroutines share.
+// The dispatcher reference feeds the per-NIC health display and is swapped
+// atomically when a service starts or stops.
+type appState struct {
+	nicMutex sync.Mutex
+	nicRows  map[string]*NICRow
+
+	dispMu sync.RWMutex
+	disp   *Dispatcher
+
+	statsMu    sync.Mutex
+	lastSample time.Time
+}
+
+func (a *appState) setActiveDispatcher(d *Dispatcher) {
+	a.dispMu.Lock()
+	a.disp = d
+	a.dispMu.Unlock()
+}
+
+func (a *appState) activeDispatcher() *Dispatcher {
+	a.dispMu.RLock()
+	defer a.dispMu.RUnlock()
+	return a.disp
 }
 
 func main() {
@@ -54,6 +81,8 @@ func main() {
 	w := a.NewWindow("Go Dispatch Proxy - Unified")
 	w.Resize(fyne.NewSize(1100, 700))
 
+	state := &appState{nicRows: make(map[string]*NICRow), lastSample: time.Now()}
+
 	// --- Left Panel Components ---
 	hostEntry := widget.NewEntry()
 	hostEntry.SetText("127.0.0.1")
@@ -65,29 +94,44 @@ func main() {
 	upstreamEntry.SetPlaceHolder("empty = direct; 127.0.0.1:1080 = VPN proxy (e.g. Karing)")
 	vpnHostEntry := widget.NewEntry()
 	vpnHostEntry.SetPlaceHolder("VPN server host(s), comma-separated (leave empty if none)")
-	// ✓ Quiet Mode: attivo di default per ridurre carico CPU/RAM
+	smartCheck := widget.NewCheck("Smart balancing (adaptive)", nil)
+	// Quiet Mode: default on to reduce CPU/RAM load
 	quietCheck := widget.NewCheck("Quiet Mode (hide DEBUG logs)", nil)
 	quietCheck.Checked = true
 
-	// ✓ Enable Logs: permette di disabilitare completamente i log
+	// Enable Logs: allows disabling logging completely
 	enableLogCheck := widget.NewCheck("Enable Logs", nil)
 	enableLogCheck.Checked = true
 
 	nicContainer := container.NewVBox()
 	statsContainer := container.NewVBox()
 
-	var nicRows = make(map[string]*NICRow)
-	var nicMutex sync.RWMutex
+	// currentSelections snapshots the interface choices on the GUI thread.
+	currentSelections := func() map[string]nicSelection {
+		state.nicMutex.Lock()
+		defer state.nicMutex.Unlock()
+		out := make(map[string]nicSelection, len(state.nicRows))
+		for ip, row := range state.nicRows {
+			out[ip] = nicSelection{Checked: row.Check.Checked, Weight: int(row.Slider.Value)}
+		}
+		return out
+	}
 
-	// Funzione per ricostruire l'interfaccia quando si fa "Refresh"
+	// refreshNICs rebuilds the interface list from the OS. Disappeared
+	// NICs (unplugged USB/Wi-Fi) leave the runtime map entirely; survivors
+	// keep the user's checkbox and weight.
 	refreshNICs := func() {
-		nicMutex.Lock()
-		defer nicMutex.Unlock()
+		saved := currentSelections()
+		loadedNICs := getValidInterfaces()
+		sort.Slice(loadedNICs, func(i, j int) bool { return loadedNICs[i].ip < loadedNICs[j].ip })
+		merged := mergeNICSelections(saved, loadedNICs)
+
+		state.nicMutex.Lock()
+		defer state.nicMutex.Unlock()
 
 		nicContainer.Objects = nil
 		statsContainer.Objects = nil
 
-		// Intestazione Statistiche (Fissa)
 		headerObj := container.NewGridWithColumns(4,
 			widget.NewLabelWithStyle("Interface", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 			widget.NewLabelWithStyle("Upload (Mb/s)", fyne.TextAlignTrailing, fyne.TextStyle{Bold: true}),
@@ -96,51 +140,43 @@ func main() {
 		)
 		statsContainer.Add(headerObj)
 
-		loadedNICs := getValidInterfaces()
-		sort.Slice(loadedNICs, func(i, j int) bool { return loadedNICs[i].ip < loadedNICs[j].ip })
-
+		newRows := make(map[string]*NICRow, len(loadedNICs))
 		for _, nic := range loadedNICs {
-			// --- Componenti Selezione (Sinistra) ---
+			sel := merged[nic.ip]
+
 			lbl := widget.NewLabel(fmt.Sprintf("%s (%s)", nic.ip, nic.name))
 			chk := widget.NewCheck("", nil)
+			chk.Checked = sel.Checked
 			sl := widget.NewSlider(1, 4)
 			sl.Step = 1
-			sl.Value = 1
-			valLbl := widget.NewLabel("1")
-
-			// Ripristina stato precedente se esiste
-			if old, ok := nicRows[nic.ip]; ok {
-				chk.Checked = old.Check.Checked
-				sl.Value = old.Slider.Value
-				valLbl.SetText(old.ValueLbl.Text)
+			sl.Value = float64(sel.Weight)
+			if sel.Weight < 1 {
+				sl.Value = 1
 			}
-
+			valLbl := widget.NewLabel(fmt.Sprintf("%d", int(sl.Value)))
 			sl.OnChanged = func(v float64) { valLbl.SetText(fmt.Sprintf("%d", int(v))) }
 
-			// --- Componenti Statistiche (Destra) ---
+			healthLbl := widget.NewLabel("")
+
 			sName := widget.NewLabel(fmt.Sprintf("%s (%s)", nic.ip, nic.name))
 			sName.Truncation = fyne.TextTruncateEllipsis
-
 			sUp := widget.NewLabel("0.00")
 			sUp.Alignment = fyne.TextAlignTrailing
-
 			sDown := widget.NewLabel("0.00")
 			sDown.Alignment = fyne.TextAlignTrailing
-
 			gr := NewMiniGraph(theme.PrimaryColor())
 
 			row := &NICRow{
 				Name: nic.name, IP: nic.ip, Check: chk, Slider: sl, ValueLbl: valLbl,
+				HealthLbl:    healthLbl,
 				StatsNameLbl: sName, UpLbl: sUp, DownLbl: sDown, Graph: gr,
 			}
-			nicRows[nic.ip] = row
+			newRows[nic.ip] = row
 
-			// ✓ Layout CORRETTO per sinistra con wrap
 			sliderContainer := container.NewHBox(widget.NewLabel("Weight:"), sl, valLbl)
 			topRow := container.NewBorder(nil, nil, chk, sliderContainer, lbl)
-			nicContainer.Add(topRow)
+			nicContainer.Add(container.NewVBox(topRow, healthLbl))
 
-			// Aggiungi a UI Destra (Grid statica)
 			statsRow := container.NewGridWithColumns(4,
 				sName,
 				sUp,
@@ -149,17 +185,22 @@ func main() {
 			)
 			statsContainer.Add(statsRow)
 		}
+		state.nicRows = newRows
 
 		nicContainer.Refresh()
 		statsContainer.Refresh()
 	}
 
 	refreshBtn := widget.NewButton("Refresh Interfaces", refreshNICs)
-	statusLabel := widget.NewLabel("🔴 Proxy: Stopped")
-	statusLabel.TextStyle = fyne.TextStyle{Bold: true}
+
+	// Status labels: Proxy and Tunnel have independent lifecycles.
+	proxyStatusLabel := widget.NewLabel("Proxy: Stopped")
+	proxyStatusLabel.TextStyle = fyne.TextStyle{Bold: true}
+	tunnelStatusLabel := widget.NewLabel("Tunnel: Stopped")
+	tunnelStatusLabel.TextStyle = fyne.TextStyle{Bold: true}
 	startBtn := widget.NewButton("Start Proxy", nil)
 
-	// --- Log Area Ottimizzata ---
+	// --- Log Area ---
 	logArea := widget.NewMultiLineEntry()
 	logArea.TextStyle = fyne.TextStyle{Monospace: true}
 	logArea.Wrapping = fyne.TextWrapBreak
@@ -170,7 +211,6 @@ func main() {
 	const maxLogLines = 100
 
 	logger := func(msg string) {
-		// ✓ Exit immediato se log disabilitati (zero overhead)
 		if !enableLogCheck.Checked {
 			return
 		}
@@ -196,10 +236,9 @@ func main() {
 		})
 	}
 
-	// ✓ Pulsante Clear Logs
 	clearLogsBtn := widget.NewButton("Clear Logs", func() {
 		logMutex.Lock()
-		logBuffer = logBuffer[:0] // Reset buffer
+		logBuffer = logBuffer[:0]
 		logMutex.Unlock()
 
 		fyne.Do(func() {
@@ -208,10 +247,64 @@ func main() {
 	})
 	clearLogsBtn.Importance = widget.LowImportance
 
-	// --- Loop Statistiche Ottimizzato ---
+	// --- Service state machines ---
+	var proxyState, tunnelState *serviceController
+
+	// refreshControls renders button and labels from the controller states;
+	// always called on the GUI thread (via fyne.Do from onChange).
+	refreshControls := func() {
+		ps, ts := proxyState.State(), tunnelState.State()
+		busy := ps == ServiceStarting || ps == ServiceStopping ||
+			ts == ServiceStarting || ts == ServiceStopping
+
+		var label string
+		switch {
+		case ts == ServiceRunning || ts == ServiceStopping:
+			label = "Stop Tunnel"
+		case ps == ServiceRunning || ps == ServiceStopping:
+			label = "Stop Proxy"
+		default:
+			label = "Start Proxy"
+		}
+
+		startBtn.SetText(label)
+		proxyStatusLabel.SetText(proxyState.describe())
+		tunnelStatusLabel.SetText(tunnelState.describe())
+		if busy {
+			startBtn.Disable()
+		} else {
+			startBtn.Enable()
+		}
+	}
+
+	proxyState = newServiceController("Proxy", func(s ServiceState, err error) {
+		fyne.Do(func() {
+			refreshControls()
+			if s == ServiceError && err != nil {
+				dialog.ShowError(err, w)
+			}
+		})
+	})
+	tunnelState = newServiceController("Tunnel", func(s ServiceState, err error) {
+		fyne.Do(func() {
+			refreshControls()
+			if s == ServiceError && err != nil {
+				dialog.ShowError(err, w)
+			}
+		})
+	})
+
+	// --- Statistics loop ---
+	// The ticker is only a scheduler; rates use the real elapsed time since
+	// the previous sample and guard against counter resets (NIC reconnect
+	// makes the new counter smaller than the old one).
 	updateStats := func() {
-		nicMutex.RLock()
-		defer nicMutex.RUnlock()
+		state.nicMutex.Lock()
+		rows := make([]*NICRow, 0, len(state.nicRows))
+		for _, row := range state.nicRows {
+			rows = append(rows, row)
+		}
+		state.nicMutex.Unlock()
 
 		counters, err := gonet.IOCounters(true)
 		if err != nil {
@@ -222,42 +315,60 @@ func main() {
 			counterMap[c.Name] = c
 		}
 
-		for _, row := range nicRows {
-			stat, exists := counterMap[row.Name]
-			if !exists {
-				continue
-			}
+		state.statsMu.Lock()
+		elapsed := time.Since(state.lastSample)
+		state.lastSample = time.Now()
+		state.statsMu.Unlock()
 
-			var upRate, downRate float64
-			if row.PrevSent > 0 {
-				elapsed := 1.0
-				upRate = float64(stat.BytesSent-row.PrevSent) * 8 / 1_000_000 / elapsed
-				downRate = float64(stat.BytesRecv-row.PrevRecv) * 8 / 1_000_000 / elapsed
-			}
-
-			row.PrevSent = stat.BytesSent
-			row.PrevRecv = stat.BytesRecv
-
-			upText := fmt.Sprintf("%.2f", upRate)
-			downText := fmt.Sprintf("%.2f", downRate)
-			totalRate := downRate + upRate
-			isChecked := row.Check.Checked
-			ip := row.IP
-
-			fyne.Do(func() {
-				row.UpLbl.SetText(upText)
-				row.DownLbl.SetText(downText)
-				row.Graph.AddValue(totalRate)
-
-				if isChecked {
-					row.StatsNameLbl.TextStyle = fyne.TextStyle{Bold: true}
-					row.StatsNameLbl.SetText(fmt.Sprintf("▶ %s", ip))
-				} else {
-					row.StatsNameLbl.TextStyle = fyne.TextStyle{Bold: false}
-					row.StatsNameLbl.SetText(fmt.Sprintf("%s", ip))
-				}
-			})
+		health := map[string]HealthSnapshot{}
+		if disp := state.activeDispatcher(); disp != nil {
+			health = disp.HealthSnapshotByIP()
 		}
+
+		type guiUpdate struct {
+			row      *NICRow
+			up, down float64
+			health   string
+		}
+		updates := make([]guiUpdate, 0, len(rows))
+		for _, row := range rows {
+			var upRate, downRate float64
+			if stat, exists := counterMap[row.Name]; exists {
+				upRate = rateMbps(row.PrevSent, stat.BytesSent, elapsed)
+				downRate = rateMbps(row.PrevRecv, stat.BytesRecv, elapsed)
+				row.PrevSent = stat.BytesSent
+				row.PrevRecv = stat.BytesRecv
+			} else {
+				// NIC gone from the counters: reset the baseline so its
+				// return does not produce a bogus spike.
+				row.PrevSent = 0
+				row.PrevRecv = 0
+			}
+
+			healthText := ""
+			if snap, ok := health[row.IP]; ok {
+				healthText = healthLabel(snap)
+			}
+			updates = append(updates, guiUpdate{row: row, up: upRate, down: downRate, health: healthText})
+		}
+
+		fyne.Do(func() {
+			for _, u := range updates {
+				u.row.UpLbl.SetText(fmt.Sprintf("%.2f", u.up))
+				u.row.DownLbl.SetText(fmt.Sprintf("%.2f", u.down))
+				u.row.Graph.AddValue(u.down + u.up)
+				u.row.HealthLbl.SetText(u.health)
+
+				ip := u.row.IP
+				if u.row.Check.Checked {
+					u.row.StatsNameLbl.TextStyle = fyne.TextStyle{Bold: true}
+					u.row.StatsNameLbl.SetText(fmt.Sprintf("▶ %s", ip))
+				} else {
+					u.row.StatsNameLbl.TextStyle = fyne.TextStyle{Bold: false}
+					u.row.StatsNameLbl.SetText(ip)
+				}
+			}
+		})
 	}
 
 	stopStats := make(chan struct{})
@@ -274,64 +385,63 @@ func main() {
 		}
 	}()
 
-	// Start Logic
-	startBtn.OnTapped = func() {
-		if proxy.running {
-			proxy.Stop()
-			startBtn.SetText("Start Proxy")
-			startBtn.Importance = widget.MediumImportance
-			statusLabel.SetText("🔴 Proxy: Stopped")
-			return
-		}
-		if tunnel.running {
-			startBtn.Disable()
-			startBtn.SetText("Stopping...")
+	// --- Start/Stop logic ---
+	stopService := func() {
+		// Tunnel first: it owns system routes and DNS.
+		if tunnelState.BeginStop() {
+			state.setActiveDispatcher(nil)
 			go func() {
 				tunnel.Stop()
-				fyne.Do(func() {
-					startBtn.SetText("Start Proxy")
-					startBtn.Importance = widget.MediumImportance
-					startBtn.Enable()
-					statusLabel.SetText("🔴 Proxy: Stopped")
-				})
+				tunnelState.StopDone()
 			}()
 			return
 		}
-
-		nicMutex.RLock()
-		var selected []string
-		for ip, row := range nicRows {
-			if row.Check.Checked {
-				weight := int(row.Slider.Value)
-				if weight > 1 {
-					selected = append(selected, fmt.Sprintf("%s@%d", ip, weight))
-				} else {
-					selected = append(selected, ip)
-				}
-			}
+		if proxyState.BeginStop() {
+			state.setActiveDispatcher(nil)
+			go func() {
+				proxy.Stop()
+				proxyState.StopDone()
+			}()
 		}
-		nicMutex.RUnlock()
+	}
 
+	startBtn.OnTapped = func() {
+		// Stop path when something is running.
+		if tunnelState.State() == ServiceRunning || proxyState.State() == ServiceRunning {
+			stopService()
+			return
+		}
+		if tunnelState.State() == ServiceStarting || proxyState.State() == ServiceStarting ||
+			tunnelState.State() == ServiceStopping || proxyState.State() == ServiceStopping {
+			return // transition in progress; button should be disabled anyway
+		}
+
+		selections := currentSelections()
+		selected := selectedBackendsFromNICs(selections)
 		if len(selected) == 0 {
 			dialog.ShowInformation("Error", "Please select at least one interface", w)
 			return
 		}
 
+		cfg := DefaultDispatchConfig()
+		cfg.Smart = smartCheck.Checked
+
 		if tunnelCheck.Checked {
+			if !tunnelState.BeginStart() {
+				return
+			}
 			logger("--- Starting Tunnel ---")
 			tunnel.SetUpstream(upstreamEntry.Text)
 			tunnel.ResolveAndExclude(vpnHostEntry.Text)
 			go func() {
-				if err := tunnel.Start(selected, logger); err != nil {
+				if err := tunnel.StartWithConfig(selected, logger, &cfg); err != nil {
 					logger(fmt.Sprintf("[ERROR] %v", err))
-					fyne.Do(func() {
-						statusLabel.SetText("🔴 Tunnel: Error")
-					})
+					tunnelState.StartFailed(err)
+					return
 				}
+				tunnelState.StartSucceeded()
+				state.setActiveDispatcher(tunnel.Dispatcher())
 			}()
-			startBtn.SetText("Stop Tunnel")
-			startBtn.Importance = widget.HighImportance
-			statusLabel.SetText("▶ Tunnel: Running")
 			return
 		}
 
@@ -341,49 +451,47 @@ func main() {
 			return
 		}
 
+		if !proxyState.BeginStart() {
+			return
+		}
 		logger("--- Starting Proxy ---")
 		go func() {
-			err = proxy.Start(hostEntry.Text, port, forwardCheck.Checked, selected, logger)
-			if err != nil {
+			if err := proxy.StartWithConfig(hostEntry.Text, port, forwardCheck.Checked, selected, logger, &cfg); err != nil {
 				logger(fmt.Sprintf("[ERROR] %v", err))
-				fyne.Do(func() {
-					statusLabel.SetText("🔴 Proxy: Error")
-				})
+				proxyState.StartFailed(err)
+				return
 			}
+			proxyState.StartSucceeded()
+			state.setActiveDispatcher(proxy.Dispatcher())
 		}()
-
-		startBtn.SetText("Stop Proxy")
-		startBtn.Importance = widget.HighImportance
-		statusLabel.SetText("▶ Proxy: Running")
 	}
 
 	w.SetOnClosed(func() {
 		close(stopStats)
-		if proxy.running {
-			proxy.Stop()
-		}
-		if tunnel.running {
-			tunnel.Stop()
-		}
+		tunnel.Stop()
+		proxy.Stop()
+		tunnelState.Reset()
+		proxyState.Reset()
 	})
 
 	// Init
 	refreshNICs()
+	refreshControls()
 
-	// --- Layout Principale ---
+	// --- Main layout ---
 
-	// Settings in alto a sinistra
 	topSettings := container.NewVBox(
 		widget.NewLabelWithStyle("Settings", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 		widget.NewForm(
 			widget.NewFormItem("Host", hostEntry),
 			widget.NewFormItem("Port", portEntry),
 		),
-		widget.NewLabel("Protocols: HTTP, SOCKS5, SOCKS4/SOCKS4a"),
+		widget.NewLabel("Protocols: HTTP, SOCKS5 (incl. UDP), SOCKS4/SOCKS4a"),
 		forwardCheck,
 		tunnelCheck,
+		smartCheck,
 		quietCheck,
-		enableLogCheck, // ✓ Checkbox per disabilitare log
+		enableLogCheck,
 		widget.NewSeparator(),
 		container.NewHBox(
 			widget.NewLabelWithStyle("Interfaces", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
@@ -394,17 +502,16 @@ func main() {
 
 	bottomControls := container.NewVBox(
 		widget.NewSeparator(),
-		statusLabel,
+		proxyStatusLabel,
+		tunnelStatusLabel,
 		startBtn,
 	)
 
-	// ✓ Lista scrollabile interfacce (CORRETTO)
 	nicScroll := container.NewVScroll(nicContainer)
-	nicScroll.SetMinSize(fyne.NewSize(280, 0)) // ✓ Larghezza minima per vedere tutte le interfacce
+	nicScroll.SetMinSize(fyne.NewSize(280, 0))
 
 	leftPanel := container.NewBorder(topSettings, bottomControls, nil, nil, nicScroll)
 
-	// ✓ Right Panel con Clear Logs button
 	logHeader := container.NewBorder(nil, nil,
 		widget.NewLabelWithStyle("Logs", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 		clearLogsBtn,
@@ -425,10 +532,6 @@ func main() {
 	w.ShowAndRun()
 }
 
-type nicInfo struct {
-	ip, name string
-}
-
 func getValidInterfaces() []nicInfo {
 	var res []nicInfo
 	ifaces, err := net.Interfaces()
@@ -436,7 +539,6 @@ func getValidInterfaces() []nicInfo {
 		return res
 	}
 
-	// ✓ Filtro interfacce virtuali migliorato
 	virtualPatterns := []string{
 		"virtual", "vbox", "vmware", "vethernet", "veth",
 		"docker", "vpn", "tap", "tun", "host-only",
@@ -473,7 +575,6 @@ func getValidInterfaces() []nicInfo {
 				ip = v.IP.String()
 			}
 
-			// ✓ Filtra IP VirtualBox (192.168.56.*) e altri range locali
 			if strings.Count(ip, ".") == 3 &&
 				!strings.HasPrefix(ip, "127.") &&
 				!strings.HasPrefix(ip, "169.254.") &&
