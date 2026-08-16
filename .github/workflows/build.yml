@@ -10,6 +10,55 @@ permissions:
   contents: write
 
 jobs:
+  # ========== CHECKS: fmt / vet / tests / cross-builds ==========
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 📄 Checkout
+        uses: actions/checkout@v6
+
+      - name: 🛠️ Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.x'
+
+      - name: 🧹 Check gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Files needing gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      # The openwrt tag excludes the Fyne GUI, so the whole networking core
+      # (dispatcher, health, SOCKS, TUN helpers, Linux resolv) builds and
+      # tests without CGO/X11 dependencies.
+      - name: 🔍 Vet
+        run: go vet -tags openwrt ./...
+
+      - name: 🧪 Test (race)
+        run: go test -tags openwrt -race -count=1 ./...
+
+      - name: 🧪 Test
+        run: go test -tags openwrt -count=1 ./...
+
+      - name: 🏗️ Cross-build openwrt targets
+        run: |
+          set -euo pipefail
+          build_one() {
+            local goarch="$1"; local goenv="$2"
+            eval "$goenv"
+            CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" go build -tags openwrt -trimpath -ldflags "-s -w" -o "/tmp/dispatch-proxy-${goarch}-check" .
+          }
+          build_one amd64 ''
+          build_one arm64 ''
+          build_one arm 'GOARM=7'
+          build_one arm 'GOARM=6'
+          build_one mipsle 'GOMIPS=softfloat'
+          build_one mips 'GOMIPS=softfloat'
+          build_one riscv64 ''
+
   # ========== WINDOWS BUILDS ==========
   build-windows-amd64:
     runs-on: ubuntu-latest
@@ -232,7 +281,7 @@ jobs:
             local gomips="${4:-}"
             local uname_arch="${5:-}"
 
-            local root="dist/release/dispatch-proxy-openwrt-1.1-${name}"
+            local root="dist/release/dispatch-proxy-openwrt-1.3-${name}"
             rm -rf "$root"
             mkdir -p \
               "$root/usr/bin" \
@@ -257,7 +306,7 @@ jobs:
             cp openwrt/release/install.sh "$root/install.sh"
             printf "%s" "$uname_arch" > "$root/ARCH"
 
-            tar -czf "dist/release/dispatch-proxy-openwrt-1.1-${name}.tar.gz" -C dist/release "dispatch-proxy-openwrt-1.1-${name}"
+            tar -czf "dist/release/dispatch-proxy-openwrt-1.3-${name}.tar.gz" -C dist/release "dispatch-proxy-openwrt-1.3-${name}"
           }
 
           mkdir -p dist/release
@@ -284,6 +333,7 @@ jobs:
   # ========== RELEASE (opzionale) ==========
   create-release:
     needs: [
+      checks,
       build-windows-amd64, build-windows-386, build-windows-arm64,
       build-linux-amd64, build-linux-386, build-linux-arm64, build-linux-arm,
       build-openwrt-bundles
@@ -316,7 +366,7 @@ jobs:
             dispatch-proxy-linux-386.tar.gz
             dispatch-proxy-linux-arm64.tar.gz
             dispatch-proxy-linux-arm.tar.gz
-            dispatch-proxy-openwrt-1.1-*.tar.gz
+            dispatch-proxy-openwrt-1.3-*.tar.gz
             SHA256SUMS.txt
           draft: false
           prerelease: false

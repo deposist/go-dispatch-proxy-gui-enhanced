@@ -28,6 +28,7 @@ func main() {
 	selectedInterfacesCSV := flag.String("interfaces", "", "comma-separated exact interface names allowed for auto-discovery")
 	includePrefixes := flag.String("include-prefixes", "usb,rndis,wwan,eth,enx", "comma-separated interface-name prefixes used by auto-discovery")
 	excludePrefixes := flag.String("exclude-prefixes", "lo,br-,docker,veth,tun,tap,wg", "comma-separated interface-name prefixes excluded by auto-discovery")
+	smart := flag.Bool("smart", false, "adaptive balancing: scale user weights at runtime by interface health (default: plain weighted round robin)")
 	flag.Parse()
 
 	var backends []string
@@ -46,11 +47,14 @@ func main() {
 		log.Print(msg)
 	}
 
+	cfg := DefaultDispatchConfig()
+	cfg.Smart = *smart
+
 	var err error
 	if *transparentMode {
 		err = proxy.StartTransparent(*listenAddr, *listenPort, backends, logger)
 	} else {
-		err = proxy.Start(*listenAddr, *listenPort, *tunnelMode, backends, logger)
+		err = proxy.StartWithConfig(*listenAddr, *listenPort, *tunnelMode, backends, logger, &cfg)
 	}
 	if err != nil {
 		log.Fatal(err)

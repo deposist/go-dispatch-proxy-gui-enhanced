@@ -1,4 +1,4 @@
-# Go Dispatch Proxy GUI Enhanced 1.2
+# Go Dispatch Proxy GUI Enhanced 1.3
 <p align="center">
   <a href="https://github.com/deposist/go-dispatch-proxy-gui-enhanced-http-socks4-openwrt/releases/latest">
     <img src="https://img.shields.io/github/v/release/deposist/go-dispatch-proxy-gui-enhanced-http-socks4-openwrt?style=for-the-badge&label=latest" alt="Latest release">
@@ -7,7 +7,7 @@
     <img src="https://img.shields.io/github/downloads/deposist/go-dispatch-proxy-gui-enhanced-http-socks4-openwrt/total?style=for-the-badge&label=downloads" alt="Downloads">
   </a>
   <a href="https://github.com/deposist/go-dispatch-proxy-gui-enhanced-http-socks4-openwrt/actions/workflows/build.yml">
-    <img src="https://img.shields.io/github/actions/workflow/status/deposist/go-dispatch-proxy-gui-enhanced-http-socks4-openwrt/build.yml?branch=master&style=for-the-badge&label=build" alt="Build">
+    <img src="https://img.shields.io/github/actions/workflow/status/deposist/go-dispatch-proxy-gui-enhanced-http-socks4-openwrt/build.yml?branch=main&style=for-the-badge&label=build" alt="Build">
   </a>
   <a href="https://github.com/deposist/go-dispatch-proxy-gui-enhanced-http-socks4-openwrt">
     <img src="https://img.shields.io/github/go-mod/go-version/deposist/go-dispatch-proxy-gui-enhanced-http-socks4-openwrt?style=for-the-badge" alt="Go">
@@ -19,9 +19,6 @@ network interfaces. It is useful when several mobile tethering links, USB
 modems, Wi-Fi WAN links, or other independent connections are available and the
 client application can open many parallel connections.
 
-Version 1.2 adds a system-wide Tunnel mode with an optional SOCKS5 upstream,
-on top of the 1.1 OpenWrt daemon.
-
 ## Screenshots
 
 ### OpenWrt LuCI module
@@ -32,19 +29,33 @@ on top of the 1.1 OpenWrt daemon.
 
 ![Desktop Dispatch Proxy GUI](docs/DispatchWindows.png)
 
-## What Is New In 1.2
+## What Is New In 1.3
 
-- Tunnel mode: a virtual network interface (dispatch-tun) that captures the
-  whole system's IPv4 traffic and spreads connections across the selected
-  interfaces. No per-application proxy configuration needed.
-- SOCKS5 upstream: route tunnel traffic through a local proxy such as Karing
-  (TUN off), while the VPN server connections themselves are dispatched
-  across your links.
-- The old "Tunnel Mode" checkbox (plain TCP forwarder) is now "Forward Mode".
-- Stop no longer freezes the window; teardown runs in the background.
-- Windows sockets are pinned to their interface with IP_UNICAST_IF.
-- OpenWrt: headless daemon, LuCI page, and release bundles for seven router
-  CPU families (from 1.1).
+- Health monitor: each selected interface is probed with real TCP connects
+  bound to that NIC (not ICMP pings, not the default route). Probes are light
+  (one connect every 3 seconds by default).
+- Circuit breaker: an interface that fails repeatedly is marked DOWN and gets
+  no new connections until it recovers; recovery requires several consecutive
+  successful probes (DOWN -> RECOVERING -> HEALTHY), so links do not flap.
+- Fast failover: staggered connection racing between interfaces (Happy
+  Eyeballs style). The first interface answers within ~300 ms, otherwise the
+  next one dials in parallel and the winner is used; losing attempts are
+  cancelled.
+- Smart balancing (optional): scales the user `@weight` at runtime by health,
+  failure rate, and dial latency. Fully off by default; Manual weighted
+  round-robin stays the default behavior.
+- SOCKS5 UDP ASSOCIATE: the local SOCKS5 listener now supports UDP relay
+  (CMD 0x03), and the Tunnel's SOCKS5 upstream carries UDP through a proper
+  RFC 1928 UDP relay instead of a TCP stream.
+- GUI: explicit service states (Starting/Running/Stopping/Error), no more
+  "Running" shown before the backend actually started; per-interface health
+  (state, RTT, last success) shown next to each NIC; vanished interfaces are
+  removed from the runtime list on Refresh.
+- Statistics no longer show giant bogus speeds after a NIC reconnect
+  (real elapsed time, counter-reset protection).
+- Linux Tunnel mode manages /etc/resolv.conf safely: atomic writes, symlink
+  detection (systemd-resolved / NetworkManager get a warning), and rollback on
+  a failed or interrupted start.
 
 ## How It Works
 
@@ -57,16 +68,82 @@ A single TCP connection still uses one link. One simple browser download may not
 combine all phones by itself unless the browser or server opens multiple
 connections.
 
+### Balancing Is Not Bonding
+
+```text
+What dispatch does:              What it does NOT do:
+
+TCP connection #1 → Wi-Fi 1      one TCP stream
+TCP connection #2 → Wi-Fi 2         ├→ Wi-Fi
+TCP connection #3 → LTE             ├→ LTE
+                                     └→ Wi-Fi 2
+```
+
+The bandwidth of a single TCP connection is never summed across links. There is
+no packet duplication, no FEC, and no multipath transport.
+
+### No TCP Stream Migration
+
+When an interface dies, its existing TCP connections cannot be moved to another
+NIC mid-stream - that would require MPTCP or a remote bonding server. What
+dispatch does instead:
+
+- new connections go through a working interface immediately (see Health
+  Monitor and Fast Failover below);
+- the dead connection is closed properly;
+- the application retries on its own and the retry lands on a healthy link.
+
+## Reliability On Unstable Links
+
+The dispatcher tracks each interface's health and reacts within seconds:
+
+```text
+Wi-Fi #1 healthy    → actively used
+Wi-Fi #1 degrading  → fewer new connections (Smart mode) or breaker countdown
+Wi-Fi #1 down       → no new connections; other links take over immediately
+Wi-Fi #1 returns    → probes succeed → RECOVERING → HEALTHY → full share again
+```
+
+Backend states shown in the GUI:
+
+| State | Meaning | New connections |
+| --- | --- | --- |
+| Healthy | recent dials/probes succeed | full user weight |
+| Degraded | a few consecutive failures | reduced weight (Smart mode) |
+| Down | circuit breaker open | none, until recovery |
+| Recovering | answering probes again | reduced weight until stable |
+
+Details:
+
+- Health checks are TCP connects to a small set of public endpoints
+  (`1.1.1.1:80`, `8.8.8.8:53`), always bound to the checked NIC (Windows:
+  `LocalAddr` + `IP_UNICAST_IF`; Linux: source IP + `BindToDevice`), never
+  routed through the default path. A single dead probe server does not mark a
+  link down (the next target is tried).
+- DOWN requires several consecutive failures (default 3); recovery requires
+  several consecutive successes (default 2). One lost packet changes nothing.
+- Connection racing starts a dial on the next interface only if the current
+  one has not connected within the race delay (default 300 ms). Everything is
+  bounded by the overall dial timeout (default 10 s).
+- Smart balancing can be switched off entirely; with it off, selection is the
+  classic weighted round robin driven purely by your `@weight` values. Smart
+  mode never rewrites your weights - it only computes a runtime score.
+
 ## Protocols
 
 The proxy listener accepts:
 
 - HTTP proxy requests, including `CONNECT` for HTTPS
-- SOCKS5
+- SOCKS5, including `CONNECT` and UDP ASSOCIATE (`CMD 0x03`) for UDP relay
 - SOCKS4
 - SOCKS4a
 - Forward mode for forwarding accepted TCP connections to configured backend
   targets
+
+SOCKS5 UDP notes: fragmentation (`FRAG != 0`) is rejected per RFC 1928; the
+client endpoint is validated (announced port, or learned from the first
+datagram); associations close with the control connection or after an idle
+timeout.
 
 Forward mode is not needed for normal internet sharing through phones. It is
 only for simple TCP forwarding to configured `host:port` backend targets.
@@ -87,9 +164,27 @@ Requirements and behavior:
 - DNS is answered by an in-process relay on `127.0.0.1:53`, forwarded through
   the selected interfaces (default upstreams `1.1.1.1`/`8.8.8.8`).
 - IPv4 only. Internet ICMP (ping) forwarding is not implemented.
+- With a SOCKS5 upstream configured, UDP flows are relayed through the
+  proxy's UDP ASSOCIATE endpoint per RFC 1928 (each flow gets its own
+  association; idle flows close after 60 s).
 
-To use it: select one or more interfaces, check **Tunnel (system interface)**,
-and click **Start**.
+### Linux DNS Handling
+
+On start, Tunnel mode backs up `/etc/resolv.conf`, writes `nameserver
+127.0.0.1` atomically (temp file + rename in the same directory), and restores
+the original on stop - including after a partially failed start. If
+`resolv.conf` is a symlink to a system-managed file (systemd-resolved stub,
+NetworkManager), the symlink is replaced (never followed) and restored on
+stop, with a warning in the log. Integration with `resolvectl` is not
+performed; if the write fails (read-only filesystem), the tunnel start fails
+and rolls back its routes rather than leaving the system without DNS.
+
+### Tunnel Limitations
+
+- IPv4 only: the TUN stack has no IPv6 network protocol, and only IPv4 /1
+  routes are installed. Native IPv6 traffic bypasses the tunnel entirely.
+- Established TCP connections are not migrated between NICs (see above).
+- SOCKS5 upstream authentication: only NO-AUTH upstreams are supported.
 
 ## OpenWrt Installation
 
@@ -101,17 +196,17 @@ Go dispatcher with the `openwrt` build tag, excluding the desktop Fyne GUI.
 For x86/64 OpenWrt routers, use the ready release bundle:
 
 ```text
-dist/release/dispatch-proxy-openwrt-1.1-x86_64.tar.gz
+dist/release/dispatch-proxy-openwrt-1.3-x86_64.tar.gz
 ```
 
 Copy it to the router and run the installer:
 
 ```sh
-scp dispatch-proxy-openwrt-1.1-x86_64.tar.gz root@192.168.1.1:/tmp/
+scp dispatch-proxy-openwrt-1.3-x86_64.tar.gz root@192.168.1.1:/tmp/
 ssh root@192.168.1.1
 cd /tmp
-tar -xzf dispatch-proxy-openwrt-1.1-x86_64.tar.gz
-cd dispatch-proxy-openwrt-1.1-x86_64
+tar -xzf dispatch-proxy-openwrt-1.3-x86_64.tar.gz
+cd dispatch-proxy-openwrt-1.3-x86_64
 sh ./install.sh
 ```
 
@@ -126,11 +221,7 @@ The installer copies:
 It also enables and restarts the service. Existing binary and UCI config are
 backed up as `.bak` files before replacement.
 
-The x86_64 release bundle SHA256 is:
-
-```text
-7E018869136D79110E1380094A46C195534513CCDD44E4FD182328353466BF3D
-```
+Checksums for every bundle are published as `SHA256SUMS.txt` in each release.
 
 ### Build With OpenWrt SDK
 
@@ -161,7 +252,7 @@ make package/custom/dispatch-proxy/compile V=s
 ```
 
 5. Install the generated `.apk` or `.ipk` on the router, depending on your
-OpenWrt version:
+   OpenWrt version:
 
 ```sh
 scp bin/packages/*/*/dispatch-proxy_* root@192.168.1.1:/tmp/
@@ -195,25 +286,13 @@ Common OpenWrt targets map roughly like this:
 Ready release bundles can be built for common router CPUs:
 
 ```text
-dispatch-proxy-openwrt-1.1-x86_64.tar.gz
-dispatch-proxy-openwrt-1.1-arm64.tar.gz
-dispatch-proxy-openwrt-1.1-armv7.tar.gz
-dispatch-proxy-openwrt-1.1-armv6.tar.gz
-dispatch-proxy-openwrt-1.1-mipsle-softfloat.tar.gz
-dispatch-proxy-openwrt-1.1-mips-softfloat.tar.gz
-dispatch-proxy-openwrt-1.1-riscv64.tar.gz
-```
-
-Current release bundle checksums:
-
-```text
-7E018869136D79110E1380094A46C195534513CCDD44E4FD182328353466BF3D  dispatch-proxy-openwrt-1.1-x86_64.tar.gz
-85AF85C61047299027CE2E220DEC30531155879DC7D0C16050EAF4EEDFDF83E9  dispatch-proxy-openwrt-1.1-arm64.tar.gz
-F61F88930E4A2C6594D059D845DE1F8BE4D14429CC6C85B9DF7AED92A90851C7  dispatch-proxy-openwrt-1.1-armv7.tar.gz
-E71B80E082DE52BBC1C6728426C34D94075C19AF38852FCB77743ED97974839E  dispatch-proxy-openwrt-1.1-armv6.tar.gz
-2FD9BA527C5C4A4534973B555EBEF21CBAB7817F4097F47CACBF6C6914D493DD  dispatch-proxy-openwrt-1.1-mipsle-softfloat.tar.gz
-AFE9DE258772798E85A1A7AE26AFB4D217EB11BB9BCFBCEFF7EECA72F2AB956E  dispatch-proxy-openwrt-1.1-mips-softfloat.tar.gz
-02D149E6CFB4A1F2FF131609D2F0B03DCA72CC487F205010275C8026D961C9FB  dispatch-proxy-openwrt-1.1-riscv64.tar.gz
+dispatch-proxy-openwrt-1.3-x86_64.tar.gz
+dispatch-proxy-openwrt-1.3-arm64.tar.gz
+dispatch-proxy-openwrt-1.3-armv7.tar.gz
+dispatch-proxy-openwrt-1.3-armv6.tar.gz
+dispatch-proxy-openwrt-1.3-mipsle-softfloat.tar.gz
+dispatch-proxy-openwrt-1.3-mips-softfloat.tar.gz
+dispatch-proxy-openwrt-1.3-riscv64.tar.gz
 ```
 
 For proper OpenWrt repository packages (`.apk` on OpenWrt 25.x, `.ipk` on older
@@ -276,6 +355,16 @@ and reloads firewall4. The rule redirects LAN TCP traffic to public IPv4
 destinations only, so router access and local/private networks stay outside the
 proxy loop.
 
+### OpenWrt Limitations
+
+Transparent mode handles TCP over IPv4 only. UDP transparent forwarding
+(original destination retrieval for redirected UDP, QUIC, conntrack timeouts)
+is a separate subsystem and is not implemented; the transparent listener is
+TCP-only by design. UDP clients on the LAN can use the SOCKS5 proxy port with
+UDP ASSOCIATE instead. The clean extension point is a second nft REDIRECT rule
+for UDP plus a UDP original-destination listener alongside
+`StartTransparent` in `transparent_openwrt.go`.
+
 ### Verify On OpenWrt
 
 ```sh
@@ -304,8 +393,9 @@ dispatch-proxy-openwrt listening on 0.0.0.0:8081 with backends: 192.168.42.236@1
 3. Click `Refresh Interfaces`.
 4. Select one or more interfaces.
 5. Adjust each interface weight if needed.
-6. Click `Start Proxy`.
-7. Configure your browser or download manager to use the local proxy.
+6. Optionally enable `Smart balancing (adaptive)`.
+7. Click `Start Proxy`.
+8. Configure your browser or download manager to use the local proxy.
 
 Default desktop proxy settings:
 
@@ -316,6 +406,38 @@ Default desktop proxy settings:
 Different applications can use different protocols on the same host and port at
 the same time. The proxy detects the protocol independently for each incoming
 connection.
+
+## IPv6 Notes
+
+- Proxy mode (HTTP/SOCKS): IPv6 destinations are supported when the selected
+  NIC has a global IPv6 address (the dial uses `tcp6`/`udp6` with that
+  address as source). If the NIC has no IPv6 address, the proxy returns a
+  clear "no IPv6 address" error instead of failing obscurely.
+- Hostname destinations resolve over IPv4 to keep the NIC binding exact.
+- Tunnel mode and OpenWrt transparent mode are IPv4-only (see above).
+
+## Testing With Unstable Links (Manual)
+
+For manual verification of the smart dispatcher behavior, an external tool
+such as Clumsy (Windows) can degrade one link while the proxy runs:
+
+```text
+Lag 500 ms          → RTT-aware weight drops, link still used
+Drop 10%            → occasional failures tolerated, link stays Healthy
+Drop 30%            → breaker countdown; racing picks the other NIC
+Full outage 30 s    → DOWN; recovery after link returns
+```
+
+Clumsy is not bundled, not a dependency, and not required for normal
+operation - it is only a manual testing aid.
+
+## Future Work / Roadmap
+
+- UDP transparent forwarding on OpenWrt (TPROXY-based).
+- IPv6 inside the TUN stack.
+- Optional username/password auth for the SOCKS5 upstream.
+- True link bonding with a remote aggregator (MPTCP-style) - explicitly out of
+  scope today; no packet duplication or FEC hacks are planned.
 
 ## Run Desktop App On Linux
 
@@ -351,6 +473,13 @@ Build a native binary:
 go build -ldflags="-s -w" -o dist/dispatch-proxy-gui .
 ```
 
+Run the tests (the `openwrt` tag skips the GUI layer, so no X11/CGO is
+needed):
+
+```sh
+go test -tags openwrt -race ./...
+```
+
 ## Build Desktop AppImage
 
 The AppImage build script downloads the required Ubuntu X11 development packages
@@ -369,12 +498,16 @@ build/Go_Dispatch_Proxy_GUI-x86_64.AppImage
 
 ## Notes
 
-- OpenWrt Transparent mode currently handles TCP over IPv4.
+- OpenWrt Transparent mode currently handles TCP over IPv4 (see OpenWrt
+  Limitations above).
 - On Linux, interface binding uses `BindToDevice` when an interface name can be
   resolved.
-- On Windows and macOS, the desktop app binds by local IP address where
+- On Windows, sockets are pinned to their interface with `IP_UNICAST_IF`
+  (and `IPV6_UNICAST_IF` for IPv6) in addition to binding the local source
+  address.
+- On macOS and other platforms, the desktop app binds by local IP address where
   supported by the OS network stack.
-- No proxy authentication is implemented.
+- No proxy authentication is implemented on the listener.
 
 ## Credits
 

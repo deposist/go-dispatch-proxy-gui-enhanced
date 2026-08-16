@@ -11,6 +11,15 @@ import (
 
 const soOriginalDst = 80
 
+// OpenWrt transparent mode is TCP-only by design. UDP transparent forwarding
+// would need its own subsystem: a second nft REDIRECT rule for UDP, a UDP
+// listener that retrieves SO_ORIGINAL_DST per datagram (the TCP getsockopt
+// trick does not apply the same way), per-flow conntrack-aware timeouts for
+// DNS/QUIC, and TPROXY for un-NATed local traffic. The clean extension point
+// is a StartTransparentUDP alongside StartTransparent below, mirroring the
+// per-destination session handling of the SOCKS5 UDP relay in
+// socks_udp_server.go. Do not bolt UDP onto handleTransparent.
+
 func (s *ProxyServer) StartTransparent(lhost string, lport int, backendsConf []string, logger LoggerFunc) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

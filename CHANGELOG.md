@@ -1,5 +1,90 @@
 # Changelog
 
+## 1.3 - 2026-08-16
+
+### Health monitoring and failover
+
+The dispatcher now watches every selected interface, so a dead Wi-Fi link
+stops receiving connections within seconds instead of after a 10-second dial
+timeout.
+
+- Each interface gets a light TCP-connect probe every 3 seconds by default.
+  The probe is bound to that exact interface (LocalAddr plus IP_UNICAST_IF on
+  Windows, source IP plus SO_BINDTODEVICE on Linux), so it cannot quietly
+  ride the default route. If the first probe target is down, the next one is
+  tried, so one dead server does not mark your link dead.
+- After several consecutive failures (default 3) the backend becomes DOWN
+  and gets no new connections. The monitor keeps probing it anyway. To come
+  back it goes through RECOVERING and needs several consecutive successes
+  (default 2), so a flapping link does not bounce in and out.
+- Dials race between interfaces: when the first one has not connected within
+  300 ms, the next one starts in parallel and the first success wins. Losing
+  attempts are cancelled and release their sockets. The overall dial timeout
+  is still 10 s. Think Happy Eyeballs, but between your WAN links.
+- Your real dials feed the same statistics. Failures count toward the
+  breaker; successes and dial RTT refresh the state.
+- Creating a UDP socket no longer counts as proof that a backend is healthy.
+  Only real socket errors count.
+
+### Smart balancing (optional)
+
+Off by default, checkbox in the GUI. Your @weight values are left alone; a
+runtime effective weight is computed from health state, smoothed failure
+rate, and dial latency. Only clearly slow links are penalized, and the lowest
+ping is not automatically the best link. Unhealthy links keep a reduced share
+instead of being dropped. With the checkbox off, selection is the same
+weighted round robin as before.
+
+### SOCKS5 UDP ASSOCIATE
+
+- The local SOCKS5 listener implements CMD 0x03 with proper RFC 1928 framing:
+  a UDP endpoint per association, client endpoint validation, FRAG != 0
+  rejection, idle timeouts, and cleanup when the control connection closes.
+- Tunnel mode with a SOCKS5 upstream now relays UDP through a real UDP
+  ASSOCIATE relay instead of tunneling datagrams through a TCP CONNECT
+  stream. When the proxy answers 0.0.0.0 as its relay address, the proxy's
+  own address is used, which is what most servers expect you to do. Each UDP
+  flow gets its own association with a 60 s idle timeout.
+
+### GUI fixes
+
+- Proxy and Tunnel now have explicit states (Stopped, Starting, Running,
+  Stopping, Error), tracked separately. Running appears only after the
+  backend has actually started, start errors are shown in a dialog,
+  duplicate Starts are impossible, and Stop waits for teardown instead of
+  freezing.
+- Refresh Interfaces rebuilds the runtime NIC list. Unplugged adapters
+  disappear completely, also from Start; survivors keep their checkbox and
+  weight.
+- Each interface row shows its health: state, RTT, and last success.
+- Speed statistics use the real elapsed time and handle counter resets, so
+  reconnecting a NIC no longer shows giant bogus speeds.
+
+### Platform and lifecycle fixes
+
+- Forward mode was broken: the configured backend target was used as the
+  local source address, which made every forward dial fail. Targets now dial
+  without a source binding and forwarding works again.
+- Linux Tunnel DNS: resolv.conf is backed up, written atomically, symlinks to
+  system-managed files (systemd-resolved, NetworkManager) are replaced rather
+  than followed and you get a warning about it, and everything is restored on
+  stop. A partially failed start rolls its routes back too.
+- IPv6 consistency: SOCKS5 IPv6 destinations dial tcp6/udp6 with the NIC's
+  IPv6 source address when it has one, and you get a clear error when it does
+  not. Hostnames still resolve over IPv4 to keep NIC binding exact.
+- Proxy Stop waits, with a bound, for active connections to drain. The DNS
+  relay no longer leaks listeners when startup fails, and the health monitor
+  is torn down on Stop. Repeated Start/Stop cycles are safe.
+- Windows IPv6 sockets are pinned with IPV6_UNICAST_IF alongside
+  IP_UNICAST_IF.
+
+### CI
+
+A new checks job runs gofmt verification, go vet, go test (and the race
+detector) over the openwrt-tagged core, plus cross-build checks for all seven
+OpenWrt target architectures on every run. OpenWrt release bundles are named
+1.3.
+
 ## 1.2 - 2026-08-16
 
 ### Tunnel mode
