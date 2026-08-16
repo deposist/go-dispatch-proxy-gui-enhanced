@@ -3,8 +3,8 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
-	"math/big"
 	"net"
 	"syscall"
 	"time"
@@ -15,114 +15,47 @@ import (
 // ipUnicastIf (IP_UNICAST_IF = 31) forces a socket's outgoing unicast packets
 // to egress a specific interface, overriding the routing table. It is the
 // Windows equivalent of SO_BINDTODEVICE and bypasses the TUN /1 routes.
-// The option value is the interface index in network byte order.
+// The option value is the interface index in network byte order. The same
+// option number on IPPROTO_IPV6 (IPV6_UNICAST_IF) applies to IPv6 sockets.
 const ipUnicastIf = 31
 
-func DialBackend(d *Dispatcher, remoteAddr string) (net.Conn, *Backend, int, error) {
-	failed := big.NewInt(0)
-	var lastLB *Backend
-	var lastIdx int
-	var lastErr error
-
-	for attempts := 0; attempts < len(d.backends); attempts++ {
-		lb, idx := d.Next()
-		if lb == nil || failed.Bit(idx) == 1 {
-			lb, idx = d.GetNextFailed(failed)
-		}
-		if lb == nil {
-			break
-		}
-
-		conn, err := dialBackendOnce(lb, remoteAddr)
-		if err == nil {
-			return conn, lb, idx, nil
-		}
-
-		lastLB = lb
-		lastIdx = idx
-		lastErr = err
-		failed.SetBit(failed, idx, 1)
-	}
-
-	return nil, lastLB, lastIdx, lastErr
-}
-
-func DialBackendUDP(d *Dispatcher, remoteAddr string) (net.Conn, *Backend, int, error) {
-	failed := big.NewInt(0)
-	var lastLB *Backend
-	var lastIdx int
-	var lastErr error
-
-	for range len(d.backends) {
-		lb, idx := d.Next()
-		if lb == nil || failed.Bit(idx) == 1 {
-			lb, idx = d.GetNextFailed(failed)
-		}
-		if lb == nil {
-			break
-		}
-
-		conn, err := dialBackendUDPOnce(lb, remoteAddr)
-		if err == nil {
-			return conn, lb, idx, nil
-		}
-
-		lastLB = lb
-		lastIdx = idx
-		lastErr = err
-		failed.SetBit(failed, idx, 1)
-	}
-
-	return nil, lastLB, lastIdx, lastErr
-}
-
-func dialBackendOnce(lb *Backend, remoteAddr string) (net.Conn, error) {
-	localAddr, err := net.ResolveTCPAddr("tcp4", lb.Address)
+// bindDial dials addr through the backend's interface: the socket is bound
+// to the backend's local source address and pinned to the interface with
+// IP_UNICAST_IF / IPV6_UNICAST_IF.
+func bindDial(ctx context.Context, lb *Backend, network, addr string, timeout time.Duration) (net.Conn, error) {
+	localAddr, err := localAddrFor(lb, network)
 	if err != nil {
 		return nil, err
 	}
 
 	dialer := net.Dialer{
 		LocalAddr: localAddr,
-		Timeout:   10 * time.Second,
+		Timeout:   timeout,
 		Control: func(network, address string, c syscall.RawConn) error {
-			return forceInterface(c, uint32(lb.IfIndex))
+			return forceInterface(c, network, uint32(lb.IfIndex))
 		},
 	}
-	return dialer.Dial("tcp4", remoteAddr)
+	return dialer.DialContext(ctx, network, addr)
 }
 
-func dialBackendUDPOnce(lb *Backend, remoteAddr string) (net.Conn, error) {
-	localAddr, err := net.ResolveUDPAddr("udp4", lb.Address)
-	if err != nil {
-		return nil, err
-	}
-
-	dialer := net.Dialer{
-		LocalAddr: localAddr,
-		Timeout:   10 * time.Second,
-		Control: func(network, address string, c syscall.RawConn) error {
-			return forceInterface(c, uint32(lb.IfIndex))
-		},
-	}
-	return dialer.Dial("udp4", remoteAddr)
-}
-
-// forceInterface binds the socket to the given interface via IP_UNICAST_IF so
-// its traffic egresses that interface even when the TUN /1 routes capture the
-// rest of the system.
-func forceInterface(c syscall.RawConn, ifIdx uint32) error {
+// forceInterface binds the socket to the given interface via IP_UNICAST_IF
+// (IPv4) or IPV6_UNICAST_IF (IPv6) so its traffic egresses that interface
+// even when the TUN /1 routes capture the rest of the system.
+func forceInterface(c syscall.RawConn, network string, ifIdx uint32) error {
 	if ifIdx == 0 {
 		return nil
 	}
 	var serr error
 	err := c.Control(func(fd uintptr) {
-		// IP_UNICAST_IF expects the interface index in network byte order.
-		var b [4]byte
-		binary.BigEndian.PutUint32(b[:], ifIdx)
+		// Both options expect the interface index in network byte order.
+		b := ipUnicastIfOptionValue(ifIdx)
+		var proto int32 = windows.IPPROTO_IP
+		if network == "tcp6" || network == "udp6" {
+			proto = windows.IPPROTO_IPV6
+		}
 		serr = windows.Setsockopt(
 			windows.Handle(fd),
-			windows.IPPROTO_IP,
+			proto,
 			ipUnicastIf,
 			&b[0],
 			4,
@@ -132,4 +65,13 @@ func forceInterface(c syscall.RawConn, ifIdx uint32) error {
 		return err
 	}
 	return serr
+}
+
+// ipUnicastIfOptionValue returns the 4-byte network-byte-order value of the
+// IP_UNICAST_IF / IPV6_UNICAST_IF socket option for the given interface
+// index. Exposed for unit tests.
+func ipUnicastIfOptionValue(ifIdx uint32) [4]byte {
+	var b [4]byte
+	binary.BigEndian.PutUint32(b[:], ifIdx)
+	return b
 }
