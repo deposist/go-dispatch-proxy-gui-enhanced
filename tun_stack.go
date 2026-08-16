@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"time"
 
 	"golang.zx2c4.com/wireguard/tun"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -132,8 +133,10 @@ func handleTCP(d *Dispatcher, log LoggerFunc, up *upstreamProxy, r *tcp.Forwarde
 
 // handleUDP creates the session endpoint synchronously (so subsequent
 // datagrams of the same flow are delivered to it), then dials and relays in
-// the background. With an upstream set, UDP is relayed as a TCP-tunnelled
-// SOCKS5 stream to the proxy, which handles datagram semantics on its side.
+// the background. Without an upstream, datagrams are relayed through a
+// connected UDP socket dispatched across the backends. With an upstream, a
+// proper RFC 1928 UDP ASSOCIATE carries the datagrams through the SOCKS5
+// relay.
 func handleUDP(d *Dispatcher, log LoggerFunc, up *upstreamProxy, r *udp.ForwarderRequest) bool {
 	id := r.ID()
 
@@ -154,32 +157,88 @@ func handleUDP(d *Dispatcher, log LoggerFunc, up *upstreamProxy, r *udp.Forwarde
 	go func() {
 		defer local.Close()
 
-		var remote net.Conn
-		var lb *Backend
-		var dialErr error
 		if up != nil && !up.IsExcluded(net.ParseIP(hostOnly(dst))) {
-			remote, dialErr = socks5Dial(up.addr, dst)
-			if dialErr != nil {
-				log(fmt.Sprintf("[TUN] upstream udp %s failed: %v", dst, dialErr))
-				return
-			}
-		} else {
-			remote, lb, _, dialErr = DialBackendUDP(d, dst)
-			if dialErr != nil {
-				log(fmt.Sprintf("[TUN] UDP dial %s failed: %v", dst, dialErr))
-				return
-			}
+			relayUDPUpstream(log, local, up.addr, dst)
+			return
+		}
+
+		remote, lb, _, dialErr := DialBackendUDP(d, dst)
+		if dialErr != nil {
+			log(fmt.Sprintf("[TUN] UDP dial %s failed: %v", dst, dialErr))
+			return
 		}
 		defer remote.Close()
 
 		if lb != nil {
 			log(fmt.Sprintf("[TUN] UDP %s -> %s (via %s)", id.RemoteAddress, dst, lb.Address))
-		} else {
-			log(fmt.Sprintf("[TUN] UDP %s -> %s (via upstream)", id.RemoteAddress, dst))
 		}
 		pipe(local, remote)
 	}()
 	return true
+}
+
+// udpIdleTimeout closes a forwarded UDP flow (and its SOCKS5 association)
+// after this much inactivity.
+const udpIdleTimeout = 60 * time.Second
+
+// relayUDPUpstream carries one UDP flow through a SOCKS5 UDP ASSOCIATE:
+// datagrams from the TUN are wrapped with the SOCKS5 UDP header and sent to
+// the relay endpoint; replies are unwrapped and written back. The TCP control
+// connection owns the association lifetime and is closed on teardown.
+func relayUDPUpstream(log LoggerFunc, local *gonet.UDPConn, proxyAddr, dst string) {
+	assoc, err := socks5UDPAssociate(proxyAddr, 10*time.Second)
+	if err != nil {
+		log(fmt.Sprintf("[TUN] upstream udp associate %s failed: %v", dst, err))
+		return
+	}
+	defer assoc.Close()
+
+	// Terminate the association when the proxy closes the control
+	// connection.
+	assoc.watchCtrl(func() { local.Close() })
+
+	finished := make(chan struct{}, 2)
+	shutdown := func() {
+		local.Close()
+		assoc.Close()
+	}
+
+	// Client -> relay.
+	go func() {
+		defer func() { finished <- struct{}{} }()
+		buf := make([]byte, 64*1024)
+		for {
+			n, err := local.Read(buf)
+			if err != nil {
+				shutdown()
+				return
+			}
+			if err := assoc.SendTo(dst, buf[:n]); err != nil {
+				shutdown()
+				return
+			}
+		}
+	}()
+
+	// Relay -> client.
+	go func() {
+		defer func() { finished <- struct{}{} }()
+		buf := make([]byte, 64*1024)
+		for {
+			_ = assoc.SetReadDeadline(time.Now().Add(udpIdleTimeout))
+			n, _, err := assoc.Read(buf)
+			if err != nil {
+				shutdown()
+				return
+			}
+			if _, err := local.Write(buf[:n]); err != nil {
+				shutdown()
+				return
+			}
+		}
+	}()
+
+	<-finished
 }
 
 func joinAddr(addr tcpip.Address, port uint16) string {

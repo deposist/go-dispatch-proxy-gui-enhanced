@@ -11,12 +11,13 @@ import (
 )
 
 const (
-	SocksVersion4 = 0x04
-	SocksVersion5 = 0x05
-	CmdConnect    = 0x01
-	AddrTypeIPv4  = 0x01
-	AddrTypeDom   = 0x03
-	AddrTypeIPv6  = 0x04
+	SocksVersion4   = 0x04
+	SocksVersion5   = 0x05
+	CmdConnect      = 0x01
+	CmdUDPAssociate = 0x03
+	AddrTypeIPv4    = 0x01
+	AddrTypeDom     = 0x03
+	AddrTypeIPv6    = 0x04
 
 	socks5NoAuth              = 0x00
 	socks5NoAcceptableMethods = 0xff
@@ -84,10 +85,6 @@ func (s *ProxyServer) handleSocks5(conn net.Conn, reader *bufio.Reader) {
 		writeSocks5Reply(conn, socks5GeneralFailure)
 		return
 	}
-	if header[1] != CmdConnect {
-		writeSocks5Reply(conn, socks5CommandUnsupported)
-		return
-	}
 
 	var dest string
 	portBuf := make([]byte, 2)
@@ -128,6 +125,17 @@ func (s *ProxyServer) handleSocks5(conn net.Conn, reader *bufio.Reader) {
 		return
 	}
 
+	switch header[1] {
+	case CmdConnect:
+		s.socks5Connect(conn, reader, dest)
+	case CmdUDPAssociate:
+		s.handleSocks5UDPAssociate(conn, dest)
+	default:
+		writeSocks5Reply(conn, socks5CommandUnsupported)
+	}
+}
+
+func (s *ProxyServer) socks5Connect(conn net.Conn, reader *bufio.Reader, dest string) {
 	remote, lb, idx, err := DialBackend(s.dispatcher, dest)
 	if err != nil {
 		s.log(fmt.Sprintf("[WARN] Connect fail %s: %v", dest, err))
