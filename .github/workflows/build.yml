@@ -27,7 +27,7 @@ jobs:
 
       - name: 🏗️ Build Windows AMD64
         run: |
-          fyne-cross windows -arch=amd64 -app-id com.gulp79.dispatchproxy -output dispatch-proxy-gui.exe .
+          fyne-cross windows -arch=amd64 -app-id com.gulp79.dispatchproxy -env GOTOOLCHAIN=auto -output dispatch-proxy-gui.exe .
 
       - name: 📤 Upload Windows AMD64
         uses: actions/upload-artifact@v7
@@ -55,7 +55,7 @@ jobs:
 
       - name: 🏗️ Build Windows 386 (32-bit)
         run: |
-          fyne-cross windows -arch=386 -app-id com.gulp79.dispatchproxy -output dispatch-proxy-gui.exe .
+          fyne-cross windows -arch=386 -app-id com.gulp79.dispatchproxy -env GOTOOLCHAIN=auto -output dispatch-proxy-gui.exe .
 
       - name: 📤 Upload Windows 386
         uses: actions/upload-artifact@v7
@@ -83,7 +83,7 @@ jobs:
 
       - name: 🏗️ Build Windows ARM64
         run: |
-          fyne-cross windows -arch=arm64 -app-id com.gulp79.dispatchproxy -output dispatch-proxy-gui.exe .
+          fyne-cross windows -arch=arm64 -app-id com.gulp79.dispatchproxy -env GOTOOLCHAIN=auto -output dispatch-proxy-gui.exe .
 
       - name: 📤 Upload Windows ARM64
         uses: actions/upload-artifact@v7
@@ -112,7 +112,7 @@ jobs:
 
       - name: 🏗️ Build Linux AMD64
         run: |
-          fyne-cross linux -arch=amd64 -app-id com.gulp79.dispatchproxy -output dispatch-proxy-gui .
+          fyne-cross linux -arch=amd64 -app-id com.gulp79.dispatchproxy -env GOTOOLCHAIN=auto -output dispatch-proxy-gui .
 
       - name: 📤 Upload Linux AMD64
         uses: actions/upload-artifact@v7
@@ -140,7 +140,7 @@ jobs:
 
       - name: 🏗️ Build Linux 386
         run: |
-          fyne-cross linux -arch=386 -app-id com.gulp79.dispatchproxy -output dispatch-proxy-gui .
+          fyne-cross linux -arch=386 -app-id com.gulp79.dispatchproxy -env GOTOOLCHAIN=auto -output dispatch-proxy-gui .
 
       - name: 📤 Upload Linux 386
         uses: actions/upload-artifact@v7
@@ -168,7 +168,7 @@ jobs:
 
       - name: 🏗️ Build Linux ARM64
         run: |
-          fyne-cross linux -arch=arm64 -app-id com.gulp79.dispatchproxy -output dispatch-proxy-gui .
+          fyne-cross linux -arch=arm64 -app-id com.gulp79.dispatchproxy -env GOTOOLCHAIN=auto -output dispatch-proxy-gui .
 
       - name: 📤 Upload Linux ARM64
         uses: actions/upload-artifact@v7
@@ -196,7 +196,7 @@ jobs:
 
       - name: 🏗️ Build Linux ARM (32-bit)
         run: |
-          fyne-cross linux -arch=arm -app-id com.gulp79.dispatchproxy -output dispatch-proxy-gui .
+          fyne-cross linux -arch=arm -app-id com.gulp79.dispatchproxy -env GOTOOLCHAIN=auto -output dispatch-proxy-gui .
 
       - name: 📤 Upload Linux ARM
         uses: actions/upload-artifact@v7
